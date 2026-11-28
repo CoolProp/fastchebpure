@@ -12,6 +12,7 @@
 #include <list>
 #include <vector>
 #include <algorithm>
+#include <iomanip>
 #include <Eigen/Dense>
 
 #include "teqp/models/multifluid.hpp"
@@ -106,8 +107,9 @@ bool are_converged(int Msplit, double tol, const Container& ce, std::size_t i){
     // leading coefficients alone, the criterion bounds the error relative to the
     // interval MEAN, which is far too loose where p and rho'' span decades inside
     // one interval near the triple point (CoolProp/CoolProp#3599: propylene glycol's
-    // bottom interval passed with p off by a factor of 8000 at 213 K).  p, rho' and
-    // rho'' are monotone on each interval, so the smallest magnitude is at an end.
+    // bottom interval passed with p off by a factor of 8000 at 213 K).  p and rho''
+    // increase monotonically and rho' has at most an interior maximum (water near
+    // 277 K), so on each interval the smallest magnitude is at an end.
     auto get_err = [Msplit](const ChebTools::ChebyshevExpansion& ce) {
         const double scale = std::min({ce.coef().head(Msplit).norm(),
                                        std::abs(ce.y_Clenshaw(ce.xmin())),
@@ -116,7 +118,9 @@ bool are_converged(int Msplit, double tol, const Container& ce, std::size_t i){
     };
     
     for (auto iexpansion = 0; iexpansion < ce.size(); ++iexpansion){
-        if (get_err(ce[iexpansion][i]) > tol){
+        // !(err <= tol): a NaN error (non-finite coefficients or endpoint values, or
+        // 0/0) is "not converged", never converged
+        if (!(get_err(ce[iexpansion][i]) <= tol)){
             return false;
         }
     }
@@ -157,6 +161,13 @@ auto vectored_dyadic_splitting(const std::size_t N, const VectorDyadicSplittingF
             if (!are_converged(M, tol, expansions, iexpansion)) {
                 double xmin = expansions[0][iexpansion].xmin();
                 double xmax = expansions[0][iexpansion].xmax();
+                // A function that never converges (a noise floor) would otherwise split
+                // every pass and grow the interval count geometrically before the pass
+                // limit; stop at a width no saturation curve needs.
+                if (past_cap && (xmax - xmin) < 1e-6*(std::abs(xmin) + std::abs(xmax))) {
+                    throw std::runtime_error("Interval [" + std::to_string(xmin) + ", " + std::to_string(xmax)
+                        + "] is narrower than 1e-6 relative and still not converged to tol=" + std::to_string(tol));
+                }
                 // Splitting is required, do a dyadic split
                 auto xmid = xmin*0.25 + xmax*0.75;
                 std::cout << "s" << std::endl;
@@ -698,7 +709,7 @@ void build_superancillaries(const std::string &fluid, const std::filesystem::pat
  */
 /// Largest |SA/mp - 1| a check may report for p, rho' or rho'' below
 /// check_Tr_max * Tcrittrue.  Above it the critical region is excluded.
-constexpr double check_max_deviation = 1e-12;
+constexpr double check_max_deviation = 1e-13;
 constexpr double check_Tr_max = 0.99;
 
 /**
@@ -708,25 +719,34 @@ constexpr double check_Tr_max = 0.99;
  there at all: a gate must not pass for lack of data.
  */
 void enforce_check_accuracy(const std::string& fluid, const nlohmann::json& check) {
+    auto sci = [](double x) { std::ostringstream o; o << std::scientific << std::setprecision(2) << x; return o.str(); };
     const double Tc = check.at("meta").at("Tcrittrue / K").get<double>();
-    double worst = 0, T_worst = 0;
+    double worst = 0, T_worst = 0, T_max_checked = 0;
+    bool any_nonfinite = false;
     std::size_t nrows = 0, nfailed = 0;
     for (const auto& row : check.at("data")) {
         const double T = row.at("T / K").get<double>();
+        T_max_checked = std::max(T_max_checked, T);
         if (T > check_Tr_max * Tc) { continue; }
         ++nrows;
         if (row.contains("errmsg")) { ++nfailed; continue; }
         const double p = row.at("p(SA) / Pa").get<double>() / row.at("p(mp) / Pa").get<double>();
         for (double ratio : {p, row.at("rho'(SA)/rho'(mp)").get<double>(), row.at("rho''(SA)/rho''(mp)").get<double>()}) {
             const double dev = std::abs(ratio - 1);
-            if (!(dev <= worst)) { worst = dev; T_worst = T; }  // NaN propagates to a failure
+            // A NaN must not be overwritten by a later finite deviation: track it apart
+            if (!std::isfinite(dev)) { any_nonfinite = true; T_worst = T; continue; }
+            if (dev > worst) { worst = dev; T_worst = T; }
         }
     }
-    if (nrows == 0 || nfailed > 0 || !(worst <= check_max_deviation)) {
+    // Coverage: a fit truncated below 0.99 Tc (e.g. by the non-monotone pruning) must
+    // not pass by checking only the range it kept
+    const bool covered = T_max_checked > check_Tr_max * Tc;
+    if (nrows == 0 || nfailed > 0 || any_nonfinite || !covered || !(worst <= check_max_deviation)) {
         throw std::runtime_error(fluid + ": check FAILED below " + std::to_string(check_Tr_max) + " Tc: "
-            + std::to_string(nrows) + " rows, " + std::to_string(nfailed) + " failed to solve, worst |SA/mp-1| = "
-            + std::to_string(worst) + " at T = " + std::to_string(T_worst) + " K (limit "
-            + std::to_string(check_max_deviation) + ")");
+            + std::to_string(nrows) + " rows, " + std::to_string(nfailed) + " failed to solve, "
+            + (any_nonfinite ? "a non-finite ratio, " : "") + (covered ? "" : "no row above the limit, ")
+            + "worst |SA/mp-1| = " + sci(worst) + " at T = " + std::to_string(T_worst) + " K (limit "
+            + sci(check_max_deviation) + ")");
     }
     std::cout << fluid << ": check passed, worst |SA/mp-1| = " << worst << " at T = " << T_worst << " K\n";
 }
@@ -788,7 +808,7 @@ void check_superancillaries(const std::string& fluid, const std::filesystem::pat
             if (std::abs(T - Tcrittrue) > 1e-14 && T < ccL.get_exps().back().xmax() && T < ccV.get_exps().back().xmax()) {
                 teqp::IsothermPureVLEResiduals<decltype(model), my_float_mp, teqp::ADBackends::multicomplex> residual(model, T);
                 rhovec = teqp::do_pure_VLE_T<decltype(residual), my_float_mp>(residual, rhoSAL*(1+1e-5), rhoSAV*(1-1e-5), 10).cast<double>();
-                if (!std::isfinite(rhovec[0])) {
+                if (!std::isfinite(rhovec[0]) || !std::isfinite(rhovec[1])) {
                     throw FailedIteration(T, "Iteration failed @T=" + std::to_string(T) + " K for " + fluid + ". Tcrittrue is " + std::to_string(Tcrittrue) + " K.");
                 }
             }
