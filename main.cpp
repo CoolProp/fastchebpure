@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <iostream>
 #include <set>
+#include <atomic>
 
 #include <boost/asio/thread_pool.hpp>
 #include <boost/asio/post.hpp>
@@ -143,8 +144,10 @@ int main(int argc, char** argv){
         return EXIT_FAILURE;
     }
 
+    // A fluid that throws in fit, check or inject must fail the run, not just print
+    std::atomic<int> nfailures{0};
     auto make_job = [&](const std::string& fluid) {
-        return [fluid, &eff_output, &eff_check, &eff_datapath, do_fit, do_check, do_inject, force, &thetas_vec]() {
+        return [fluid, &eff_output, &eff_check, &eff_datapath, do_fit, do_check, do_inject, force, &thetas_vec, &nfailures]() {
             auto outfile   = eff_output / (fluid + "_exps.json");
             auto checkfile = eff_check  / (fluid + "_check.json");
             auto fluidfile = eff_datapath / "dev" / "fluids" / (fluid + ".json");
@@ -170,6 +173,7 @@ int main(int argc, char** argv){
                 }
             } catch (const std::exception& e) {
                 std::cerr << "[" << fluid << "]: " << e.what() << "\n";
+                ++nfailures;
             }
         };
     };
@@ -187,5 +191,9 @@ int main(int argc, char** argv){
         }
     }
 
+    if (nfailures > 0) {
+        std::cerr << nfailures << " of " << fluids_to_run.size() << " fluid(s) FAILED\n";
+        return EXIT_FAILURE;
+    }
     return EXIT_SUCCESS;
 }
