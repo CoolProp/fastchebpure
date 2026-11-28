@@ -11,6 +11,7 @@
 #include <tuple>
 #include <list>
 #include <vector>
+#include <algorithm>
 #include <Eigen/Dense>
 
 #include "teqp/models/multifluid.hpp"
@@ -100,8 +101,19 @@ auto vector_factory(const std::size_t N, const VectorDyadicSplittingFunction& fu
 // according to the convergence criterion
 template<typename Container = std::vector<std::vector<ChebTools::ChebyshevExpansion>>>
 bool are_converged(int Msplit, double tol, const Container& ce, std::size_t i){
-    // Convenience function to get the M-element norm ratio, which is our convergence criterion
-    auto get_err = [Msplit](const ChebTools::ChebyshevExpansion& ce) { return ce.coef().tail(Msplit).norm() / ce.coef().head(Msplit).norm(); };
+    // The convergence criterion is the norm of the last M coefficients relative to
+    // the smallest magnitude the function takes on the interval.  Relative to the
+    // leading coefficients alone, the criterion bounds the error relative to the
+    // interval MEAN, which is far too loose where p and rho'' span decades inside
+    // one interval near the triple point (CoolProp/CoolProp#3599: propylene glycol's
+    // bottom interval passed with p off by a factor of 8000 at 213 K).  p, rho' and
+    // rho'' are monotone on each interval, so the smallest magnitude is at an end.
+    auto get_err = [Msplit](const ChebTools::ChebyshevExpansion& ce) {
+        const double scale = std::min({ce.coef().head(Msplit).norm(),
+                                       std::abs(ce.y_Clenshaw(ce.xmin())),
+                                       std::abs(ce.y_Clenshaw(ce.xmax()))});
+        return ce.coef().tail(Msplit).norm() / scale;
+    };
     
     for (auto iexpansion = 0; iexpansion < ce.size(); ++iexpansion){
         if (get_err(ce[iexpansion][i]) > tol){
@@ -117,8 +129,16 @@ using VectorDyadicSplittingCallback = std::function<void(int, const Container&)>
 template<typename Container = std::vector<std::vector<ChebyshevExpansion>>>
 auto vectored_dyadic_splitting(const std::size_t N, const VectorDyadicSplittingFunction& func, const double xmin, const double xmax,
     const int M, const double tol, const int max_refine_passes = 8,
-    const VectorDyadicSplittingCallback& callback = nullptr) -> Container
+    const VectorDyadicSplittingCallback& callback = nullptr,
+    const double x_must_converge_below = -1e300, const int max_total_passes = 64) -> Container
 {
+    // Intervals whose upper end lies below x_must_converge_below keep being refined
+    // after max_refine_passes (up to max_total_passes) and must converge; failing
+    // that is an error, not a silently returned unconverged interval.  Above it
+    // (the near-critical region) max_refine_passes still caps the refinement.
+    // The 0.25/0.75 split shrinks the leftmost interval by only 0.75 per pass, so
+    // 12 passes leave it 3.2% of the whole range wide (14.6 K for propylene glycol).
+    auto must_converge = [&](double xmax_interval) { return xmax_interval < x_must_converge_below; };
     
     // Start off with the full domain from xmin to xmax
     auto vector_expansions = vector_factory(N, func, xmin, xmax);
@@ -128,10 +148,12 @@ auto vectored_dyadic_splitting(const std::size_t N, const VectorDyadicSplittingF
     }
 
     // Now enter into refinement passes
-    for (int refine_pass = 0; refine_pass < max_refine_passes; ++refine_pass) {
+    for (int refine_pass = 0; refine_pass < std::max(max_refine_passes, max_total_passes); ++refine_pass) {
         bool all_converged = true;
+        const bool past_cap = refine_pass >= max_refine_passes;
         // Start at the right and move left because insertions will make the length increase
         for (int iexpansion = static_cast<int>(expansions[0].size())-1; iexpansion >= 0; --iexpansion) {
+            if (past_cap && !must_converge(expansions[0][iexpansion].xmax())) { continue; }
             if (!are_converged(M, tol, expansions, iexpansion)) {
                 double xmin = expansions[0][iexpansion].xmin();
                 double xmax = expansions[0][iexpansion].xmax();
@@ -175,6 +197,15 @@ auto vectored_dyadic_splitting(const std::size_t N, const VectorDyadicSplittingF
         }
         
         if (all_converged) { break; }
+    }
+    // Fail closed: an unconverged interval below the near-critical region means the
+    // fit is not to tolerance there, and must not be written out.
+    for (std::size_t i = 0; i < expansions[0].size(); ++i) {
+        if (must_converge(expansions[0][i].xmax()) && !are_converged(M, tol, expansions, i)) {
+            throw std::runtime_error("Interval [" + std::to_string(expansions[0][i].xmin()) + ", "
+                + std::to_string(expansions[0][i].xmax()) + "] did not converge to tol="
+                + std::to_string(tol) + " in " + std::to_string(max_total_passes) + " refinement passes");
+        }
     }
     return expansions;
 };
@@ -481,7 +512,11 @@ void build_superancillaries(const std::string &fluid, const std::filesystem::pat
         }
         // Now we obtain values from the database
         auto d = densitydb.at(T); // Retrieve from cache
-        return {static_cast<double>(d.rhoL), static_cast<double>(d.rhoV), static_cast<double>(d.pL)};
+        // Fit p from the vapor side.  At low reduced temperature the liquid-side
+        // p = rho'RT(1+Ar01) amplifies an error in rho' by rho'(dp/drho')/p, about 1e12
+        // for propylene glycol at 213 K, so pL carried a smooth 1.2e-4 error there;
+        // the near-ideal vapor side passes the error in rho'' through unamplified.
+        return {static_cast<double>(d.rhoL), static_cast<double>(d.rhoV), static_cast<double>(d.pV)};
     };
 
     double Tmin = std::max(Ttriple, Tmin_sat), Tmax = Tcrittrue, tol = 1e-12;
@@ -532,7 +567,8 @@ void build_superancillaries(const std::string &fluid, const std::filesystem::pat
         exps = vectored_dyadic_splitting(
             N,
             get_VLE_values,
-            Tmin, Tmax, Msplit, tol, max_refine_passes, callback
+            Tmin, Tmax, Msplit, tol, max_refine_passes, callback,
+            Tcrittrue*(1-critical_polynomial_Theta)
         );
     }
     catch (FailedIteration&f) {
@@ -660,6 +696,41 @@ void build_superancillaries(const std::string &fluid, const std::filesystem::pat
  \param input_file_path The path to the superancillaries to be loaded from, in JSON format
  \param outfile The path to the file to be written by this file
  */
+/// Largest |SA/mp - 1| a check may report for p, rho' or rho'' below
+/// check_Tr_max * Tcrittrue.  Above it the critical region is excluded.
+constexpr double check_max_deviation = 1e-12;
+constexpr double check_Tr_max = 0.99;
+
+/**
+ Throw unless every check row below check_Tr_max * Tcrittrue agrees with the
+ extended-precision VLE to check_max_deviation.  A row that failed to solve
+ (errmsg) below that temperature also fails, and so does a check with no rows
+ there at all: a gate must not pass for lack of data.
+ */
+void enforce_check_accuracy(const std::string& fluid, const nlohmann::json& check) {
+    const double Tc = check.at("meta").at("Tcrittrue / K").get<double>();
+    double worst = 0, T_worst = 0;
+    std::size_t nrows = 0, nfailed = 0;
+    for (const auto& row : check.at("data")) {
+        const double T = row.at("T / K").get<double>();
+        if (T > check_Tr_max * Tc) { continue; }
+        ++nrows;
+        if (row.contains("errmsg")) { ++nfailed; continue; }
+        const double p = row.at("p(SA) / Pa").get<double>() / row.at("p(mp) / Pa").get<double>();
+        for (double ratio : {p, row.at("rho'(SA)/rho'(mp)").get<double>(), row.at("rho''(SA)/rho''(mp)").get<double>()}) {
+            const double dev = std::abs(ratio - 1);
+            if (!(dev <= worst)) { worst = dev; T_worst = T; }  // NaN propagates to a failure
+        }
+    }
+    if (nrows == 0 || nfailed > 0 || !(worst <= check_max_deviation)) {
+        throw std::runtime_error(fluid + ": check FAILED below " + std::to_string(check_Tr_max) + " Tc: "
+            + std::to_string(nrows) + " rows, " + std::to_string(nfailed) + " failed to solve, worst |SA/mp-1| = "
+            + std::to_string(worst) + " at T = " + std::to_string(T_worst) + " K (limit "
+            + std::to_string(check_max_deviation) + ")");
+    }
+    std::cout << fluid << ": check passed, worst |SA/mp-1| = " << worst << " at T = " << T_worst << " K\n";
+}
+
 void check_superancillaries(const std::string& fluid, const std::filesystem::path& input_file_path, const std::filesystem::path& outfile, const std::filesystem::path& datapath) {
     const std::filesystem::path fluid_json_path = datapath / "dev" / "fluids" / (fluid + ".json");
     auto model = teqp::build_multifluid_model({ fluid_json_path.string()}, datapath.string());
@@ -731,7 +802,12 @@ void check_superancillaries(const std::string& fluid, const std::filesystem::pat
             // Calculate the pressures in each phase
             using tdxflt = teqp::TDXDerivatives<decltype(model), my_float_mp, Eigen::ArrayX<my_float_mp>>;
             const auto z = (Eigen::ArrayX<my_float_mp>(1) << 1.0).finished();
-            auto pmp = static_cast<double>(rhovec[0]*R*T*(1.0 + tdxflt::get_Ar01<teqp::ADBackends::multicomplex>(model, T, rhovec[0], z)));
+            // Pressure from the VAPOR density.  rhovec was rounded to double above, and
+            // on the liquid side p = rho'RT(1+Ar01) cancels to 1e-9 near the triple point:
+            // one ulp in rho' times the liquid's dp/drho is ~1e-4 relative at 2e-4 Pa
+            // (propylene glycol, 213 K), which swamps the SA error being checked.  The
+            // vapor side is near-ideal, so an ulp in rho'' is an ulp in p.
+            auto pmp = static_cast<double>(rhovec[1]*R*T*(1.0 + tdxflt::get_Ar01<teqp::ADBackends::multicomplex>(model, T, rhovec[1], z)));
             
             db.push_back(nlohmann::json{
                 {"T / K", T},
@@ -773,6 +849,8 @@ void check_superancillaries(const std::string& fluid, const std::filesystem::pat
         {"data", db}
     };
     std::ofstream ofs(outfile); ofs << jo.dump(2);
+    // Gate after writing, so a failing check file is still there to inspect
+    enforce_check_accuracy(fluid, jo);
 }
 
 /**
@@ -845,6 +923,8 @@ void inject_superancillary(const std::string& fluid,
             " hashes to " + current_hash + " but expansions were fit against " + expected_hash +
             ". Run `fitcheb fit -f " + fluid + "` to regenerate, or pass --force to inject anyway.");
     }
+    // Never ship an expansion whose check failed; --force does not bypass this.
+    enforce_check_accuracy(fluid, check);
 
     // Downsample check_points to (at most) len(thetas) rows, one per Theta value.
     // Theta = (Tcrittrue - T) / Tcrittrue; we pick the row whose T is closest to
@@ -871,10 +951,20 @@ void inject_superancillary(const std::string& fluid,
         return best;
     };
 
-    nlohmann::json check_points = nlohmann::json::array();
+    // Always lead with the lowest checked temperature (the bottom of the range, at or
+    // near the triple point).  The Theta defaults never reach below 0.5 Tc, so the
+    // stored points could not see propylene glycol's bottom interval, which was off
+    // by a factor of 8000 at 213 K (CoolProp/CoolProp#3599).
+    std::vector<std::size_t> picks;
+    picks.push_back(static_cast<std::size_t>(std::min_element(Ts.begin(), Ts.end()) - Ts.begin()));
     for (double theta : thetas) {
-        double T_target = Tcrittrue_check * (1.0 - theta);
-        const auto& row = all_data[nearest_idx(T_target)];
+        const std::size_t idx = nearest_idx(Tcrittrue_check * (1.0 - theta));
+        if (std::find(picks.begin(), picks.end(), idx) == picks.end()) { picks.push_back(idx); }
+    }
+
+    nlohmann::json check_points = nlohmann::json::array();
+    for (std::size_t idx : picks) {
+        const auto& row = all_data[idx];
 
         // Only pass through the keys that CoolProp's loader expects.
         // If the check file pre-dates the p(SA)/p(mp) column (Bug 3), derive it.
