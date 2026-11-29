@@ -25,7 +25,7 @@ After running, the output should be in the ``output`` folder. If files already e
 
 With no subcommand, ``fit`` and ``check`` are run; ``inject`` must be invoked explicitly.
 
-``inject`` is safe to rerun: it refuses if the expansion file's ``source_eos_hash`` does not match the destination EOS (pass ``--force`` to override), writes atomically via a temp file + rename, and is a no-op when the destination would be byte-identical. This replaces the legacy ``externals/CoolProp/dev/scripts/inject_superancillary.py`` script.
+``inject`` is safe to rerun: it refuses if the expansion file's ``source_eos_hash`` does not match the destination EOS (pass ``--force`` to override), writes atomically via a temp file + rename, and is a no-op when the destination would be byte-identical. This replaces the legacy ``externals/CoolProp/dev/scripts/inject_superancillary.py`` script. It writes the fluid file in CoolProp's own format, Python's ``json.dumps(indent=2)``, keeping the file's trailing-newline state, so its output needs no re-formatting (``canonical_json.hpp``, tested against Python-generated fixtures by ``test_canonical_json``).
 
 ## Figures
 

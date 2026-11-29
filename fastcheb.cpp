@@ -30,6 +30,7 @@ using my_float_mp = boost::multiprecision::number<boost::multiprecision::cpp_bin
 #include "ChebTools/ChebTools.h"
 
 #include "eos_hash.hpp"
+#include "canonical_json.hpp"
 
 extern const std::filesystem::path teqp_datapath{ "../externals/CoolProp" };
 extern const std::filesystem::path output_prefix{"../output/"};
@@ -1017,8 +1018,14 @@ void inject_superancillary(const std::string& fluid,
 
     dest["EOS"][0]["SUPERANCILLARY"] = std::move(sa);
 
-    std::string new_text = dest.dump(2);
-    new_text.push_back('\n');  // match `json.dump(indent=2)` + trailing newline convention
+    // CoolProp's fluid files are Python json.dumps(indent=2), which nlohmann's
+    // dump(2) does not reproduce (float digits, non-ASCII escaping), and most have
+    // no trailing newline (#16).  Write the same format, and keep whatever the file
+    // had at its end, so an inject that changes nothing is byte-identical.
+    std::string new_text = canonical_json::dumps(dest, 2);
+    if (!dest_text.empty() && dest_text.back() == '\n') {
+        new_text.push_back('\n');
+    }
 
     if (new_text == dest_text) {
         std::cout << "Unchanged: " << fluid_json_path.filename().string() << "\n";

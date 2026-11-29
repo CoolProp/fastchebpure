@@ -54,9 +54,23 @@ target_include_directories(bench
 target_compile_definitions(bench PUBLIC -DTEQP_MULTIPRECISION_ENABLED)
 target_compile_definitions(bench PUBLIC -DTEQP_MULTICOMPLEX_ENABLED)
 
+add_executable(test_canonical_json test_canonical_json.cpp)
+target_link_libraries(test_canonical_json Catch2WithMain)
+target_compile_features(test_canonical_json PRIVATE cxx_std_17)
+target_include_directories(test_canonical_json
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/externals/teqp/externals/nlohmann_json"
+)
+target_compile_definitions(test_canonical_json PRIVATE
+    CANONICAL_JSON_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/canonical_json_fixtures.json")
+
+enable_testing()
+add_test(NAME test_canonical_json COMMAND test_canonical_json)
+
 add_executable(test_eos_hash test_eos_hash.cpp)
 target_link_libraries(test_eos_hash Catch2WithMain)
 target_include_directories(test_eos_hash
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/externals/teqp/externals/nlohmann_json"
 )
+add_test(NAME test_eos_hash COMMAND test_eos_hash)
